@@ -72,7 +72,11 @@ export async function extractSignals(
         const t = obj['@type'];
         if (typeof t === 'string') jsonLdTypes.push(t);
         else if (Array.isArray(t)) t.forEach((x) => typeof x === 'string' && jsonLdTypes.push(x));
-        if (Array.isArray(obj['@graph'])) (obj['@graph'] as unknown[]).forEach(collect);
+        // Walk every nested value: types often sit under @graph, publisher, provider, etc.
+        for (const v of Object.values(obj)) {
+          if (Array.isArray(v)) v.forEach(collect);
+          else if (v && typeof v === 'object') collect(v);
+        }
       };
       if (Array.isArray(parsed)) parsed.forEach(collect);
       else collect(parsed);
@@ -117,8 +121,13 @@ export async function extractSignals(
   });
 
   // Conversion signals
-  const formCount = $('form').length;
-  const bodyText = $('body').text().replace(/\s+/g, ' ').trim();
+  // Forms are often injected by plugins or JS widgets; count their markers too.
+  const FORM_EMBED = /(wpcf7|gform_wrapper|gform_|wpforms|hs-form|hbspt\.forms|jotform|typeform|formstack|housecallpro|servicetitan|scheduleengine|calendly)/i;
+  const formCount = $('form').length || (FORM_EMBED.test(html) ? 1 : 0);
+  // Visible text only: script/style contents are not page copy.
+  const $body = $('body').clone();
+  $body.find('script, style, noscript, template').remove();
+  const bodyText = $body.text().replace(/\s+/g, ' ').trim();
   const bodyLower = bodyText.toLowerCase();
   const telHref = $('a[href^="tel:"]').length > 0;
   const mailtoHref = $('a[href^="mailto:"]').length > 0;
@@ -145,8 +154,14 @@ export async function extractSignals(
 
   // Content depth + freshness
   const wordCount = bodyText.split(/\s+/).filter((w) => w.length > 1).length;
-  const yearMatches = bodyText.match(/\b(19|20)\d{2}\b/g) || [];
-  const years = yearMatches.map(Number).filter((y) => y >= 1990 && y <= 2100);
+  // A founding year ("since 1998", "founded in 2007") says nothing about freshness.
+  const years: number[] = [];
+  for (const m of bodyText.matchAll(/\b(19|20)\d{2}\b/g)) {
+    const before = bodyText.slice(Math.max(0, (m.index ?? 0) - 30), m.index).toLowerCase();
+    if (/(since|founded|established|est\.?|incorporated|started|in business)\s*(in\s*)?$/.test(before)) continue;
+    const y = Number(m[0]);
+    if (y >= 1990 && y <= 2100) years.push(y);
+  }
   const copyrightYear = years.length ? Math.max(...years) : null;
 
   // Factual density: numbers + proper nouns suggest substantive content
@@ -170,10 +185,23 @@ export async function extractSignals(
     if (res.ok) {
       const txt = (await res.text()).toLowerCase();
       const aiBots = ['gptbot', 'claudebot', 'perplexitybot', 'google-extended', 'ccbot'];
-      const blocked = aiBots.some((bot) => {
-        const re = new RegExp(`user-agent:\\s*${bot}[\\s\\S]*?disallow:\\s*/`, 'i');
-        return re.test(txt);
-      });
+      // Parse groups: a bot is blocked only by a full-site "Disallow: /" in a group that names it.
+      const groups: { agents: string[]; fullBlock: boolean }[] = [];
+      let cur: { agents: string[]; fullBlock: boolean } | null = null;
+      let lastWasAgent = false;
+      for (const raw of txt.split(/\r?\n/)) {
+        const line = raw.replace(/#.*/, '').trim();
+        const ua = line.match(/^user-agent:\s*(.+)$/);
+        if (ua) {
+          if (!cur || !lastWasAgent) { cur = { agents: [], fullBlock: false }; groups.push(cur); }
+          cur.agents.push(ua[1].trim());
+          lastWasAgent = true;
+          continue;
+        }
+        if (line) lastWasAgent = false;
+        if (cur && /^disallow:\s*\/\s*$/.test(line)) cur.fullBlock = true;
+      }
+      const blocked = aiBots.some((bot) => groups.some((g) => g.fullBlock && g.agents.includes(bot)));
       robotsAllowsAi = !blocked;
     }
   } catch {
@@ -195,9 +223,10 @@ export async function extractSignals(
     lang: $('html').attr('lang')?.trim() || null,
     viewport,
     jsonLdTypes: uniqTypes,
-    hasOrganizationSchema: uniqTypes.some((t) => /organization|localbusiness|professionalservice/i.test(t)),
+    hasOrganizationSchema: uniqTypes.some((t) => /^(organization|corporation|localbusiness|professionalservice|store|restaurant|homeandconstructionbusiness|electrician|plumber|roofingcontractor|hvacbusiness|generalcontractor|housepainter|locksmith|movingcompany|dentist|medicalbusiness|medicalclinic|physician|automotivebusiness|autorepair|legalservice|attorney|financialservice|realestateagent|healthandbeautybusiness|foodestablishment)$/i.test(t)),
     hasFaqSchema: uniqTypes.some((t) => /faqpage|qapage|question/i.test(t)),
-    hasLocalBusinessSchema: uniqTypes.some((t) => /localbusiness|professionalservice|store|restaurant/i.test(t)),
+    // Schema.org subtypes of LocalBusiness count (Electrician, Plumber, RoofingContractor, ...).
+    hasLocalBusinessSchema: uniqTypes.some((t) => /^(localbusiness|professionalservice|store|restaurant|homeandconstructionbusiness|electrician|plumber|roofingcontractor|hvacbusiness|generalcontractor|housepainter|locksmith|movingcompany|dentist|medicalbusiness|medicalclinic|physician|automotivebusiness|autorepair|legalservice|attorney|financialservice|realestateagent|healthandbeautybusiness|foodestablishment)$/i.test(t)),
     imageCount,
     imagesMissingAlt,
     internalLinks,
